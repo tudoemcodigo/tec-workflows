@@ -1,0 +1,57 @@
+name: Lockfiles do Dependabot (TEC)
+description: >
+  Passos do dependabot-lockfiles.yml, um por job (privilégios separados): avaliar (o PR do Dependabot qualifica?),
+  coletar (copia os packages.lock.json depois do restore) e aplicar (valida o artefato, commita só os lockfiles e envia).
+
+inputs:
+  command:
+    description: "avaliar, coletar ou aplicar"
+    required: true
+  pr-number:
+    description: "Número do PR (avaliar)"
+    default: ""
+  base-branch:
+    description: "Ramo base esperado do PR (avaliar)"
+    default: main
+  lockfiles-dir:
+    description: "Pasta do artefato: destino em coletar, origem em aplicar"
+    default: ""
+  head-ref:
+    description: "Ramo do PR, já validado pelo avaliar (aplicar)"
+    default: ""
+  token:
+    description: "github.token: leitura da API em avaliar; push em aplicar (o job precisa de contents: write)"
+    default: ""
+
+outputs:
+  qualifica:
+    description: "true se o PR qualifica (avaliar)"
+    value: ${{ steps.run.outputs.qualifica }}
+  head-sha:
+    description: "SHA do ramo do PR no momento da avaliação (avaliar)"
+    value: ${{ steps.run.outputs.head-sha }}
+  head-ref:
+    description: "Ramo do PR (avaliar)"
+    value: ${{ steps.run.outputs.head-ref }}
+  enviado:
+    description: "true se um commit foi enviado ao ramo (aplicar)"
+    value: ${{ steps.run.outputs.enviado }}
+
+runs:
+  using: composite
+  steps:
+    # Tudo entra por env, nunca por interpolação no script. python -I ignora PYTHON* e o diretório atual (que, no
+    # job de restore, é o checkout do PR).
+    - name: Executar
+      id: run
+      shell: bash
+      env:
+        COMMAND: ${{ inputs.command }}
+        PR_NUMBER: ${{ inputs.pr-number }}
+        BASE_BRANCH: ${{ inputs.base-branch }}
+        LOCKFILES_OUT: ${{ inputs.lockfiles-dir }}
+        LOCKFILES_IN: ${{ inputs.lockfiles-dir }}
+        HEAD_REF: ${{ inputs.head-ref }}
+        GH_TOKEN: ${{ inputs.token }}
+        SCRIPT: ${{ github.action_path }}/dependabot_lockfiles.py
+      run: python3 -I "$SCRIPT" "$COMMAND"

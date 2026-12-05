@@ -1,0 +1,32 @@
+version: 2
+updates:
+  # Workflows (.github/workflows) e composite actions (actions/*): actions fixadas por SHA, atualizadas num PR só
+  - package-ecosystem: github-actions
+    directories: ["/", "/actions/*"]
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 14
+    commit-message:
+      prefix: "ci"
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # SDK do template/global.json (canônico, copiado para os componentes): versão exata (rollForward disable), porque o
+  # patch do SDK decide os pacotes implícitos gravados nos lockfiles. Todo SDK novo (patch ou band) chega por PR aqui e
+  # vai para os componentes pelo scripts/sync-template.sh, com os lockfiles regenerados, nunca de surpresa num release.
+  - package-ecosystem: dotnet-sdk
+    directory: /template
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 14
+    commit-message:
+      prefix: "deps"
+    # SDK de outra major (ex.: 11.x) só entra à mão, junto com o alvo novo (net11.0)
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]

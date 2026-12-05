@@ -1,0 +1,173 @@
+name: Lockfiles do Dependabot (.NET)
+
+# Regenera os packages.lock.json de um PR do Dependabot (NuGet). O Dependabot atualiza o Directory.Packages.props, mas
+# não os lockfiles de projetos que recebem o pacote por dependência transitiva (CentralTransitive): o restore
+# --locked-mode do CI falharia com NU1004. Este workflow roda "dotnet restore --force-evaluate" e commita SÓ os
+# packages.lock.json alterados no próprio ramo do PR. Chamado pelo .github/workflows/dependabot-lockfiles.yml de cada
+# componente (arquivo canônico do template, evento pull_request_target).
+#
+# Modelo de ameaça e privilégio mínimo: três jobs, cada um com o token mínimo e nenhum com cache.
+#
+#   avaliar ──(qualifica?)── restaurar ─────────────── publicar
+#   lê a API; sem código      executa o restore         valida o artefato, commita só os
+#   do PR; sem checkout       (único passo que toca     lockfiles, envia, dispara o CI
+#   contents/pull-requests    código do PR);            contents: write + actions: write;
+#   : read                    contents/packages: read   não executa código do PR
+#
+#  - avaliar só deixa passar PR aberto, de autor dependabot[bot] (Bot), ramo dependabot/nuget/* do PRÓPRIO repositório
+#    (nunca fork), para o ramo base esperado, que altere apenas packages.lock.json e, no Directory.Packages.props
+#    (arquivo MSBuild), linhas <PackageVersion Include Version /> simples em ItemGroup existente (ou a versão de linha
+#    existente), comparado com a base de mesclagem: qualquer outra diferença recusa. Logo, todo o código que o MSBuild
+#    avalia no restore (csproj, targets, nuget.config, global.json, resto do props) é idêntico ao já mergeado na main:
+#    o restore não executa nada novo. O SHA avaliado é o que os jobs seguintes usam.
+#  - restaurar roda só "dotnet restore --force-evaluate" (o NuGet restore não executa código de pacote: scripts
+#    install/init existem apenas no packages.config do Visual Studio; props/targets e analisadores de pacotes só são
+#    importados no build). Token de leitura (contents/packages), sem segredos, sem cache (setup-dotnet sem "cache":
+#    cache gravado por pull_request_target seria lido pela main) e checkout sem credencial gravada.
+#  - publicar trata o artefato como não confiável (caminho, tamanho, JSON, link simbólico), grava só lockfiles em
+#    pastas de projeto, confere o índice do git e envia SEM force: se o Dependabot moveu o ramo, o push é recusado.
+#
+# O push com GITHUB_TOKEN não dispara o CI do PR (regra do GitHub, evita laços). Por isso o último passo dispara o
+# workflow de CI do componente por workflow_dispatch no ramo (exceção da regra); o check "ci / ci-ok" do novo commit
+# vem dessa execução. Não há laço: o push não reativa este workflow, e sem alteração nos lockfiles nada é commitado.
+#
+# Permissões que o chamador concede: contents: write, pull-requests: read, packages: read, actions: write
+on:
+  workflow_call:
+    inputs:
+      base-branch:
+        description: "Ramo base dos PRs do Dependabot"
+        type: string
+        default: main
+      ci-workflow:
+        description: "Arquivo do workflow de CI do componente (precisa ter workflow_dispatch), disparado depois do commit"
+        type: string
+        default: ci.yml
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+
+jobs:
+  avaliar:
+    name: Avaliar PR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      qualifica: ${{ steps.avaliar.outputs.qualifica }}
+      head-sha: ${{ steps.avaliar.outputs.head-sha }}
+      head-ref: ${{ steps.avaliar.outputs.head-ref }}
+    steps:
+      - name: Avaliar
+        id: avaliar
+        uses: tudoemcodigo/tec-workflows/actions/dependabot-lockfiles@v1
+        with:
+          command: avaliar
+          pr-number: ${{ github.event.pull_request.number }}
+          base-branch: ${{ inputs.base-branch }}
+          token: ${{ github.token }}
+
+  restaurar:
+    name: Restore (--force-evaluate)
+    needs: avaliar
+    if: needs.avaliar.outputs.qualifica == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read   # feed interno (tec-interno); a credencial só existe no processo do restore
+    steps:
+      # SHA avaliado (não a ref do PR): o que foi aprovado é exatamente o que roda
+      - name: Checkout (SHA avaliado)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.avaliar.outputs.head-sha }}
+          persist-credentials: false
+
+      # Sem "cache": o cache gravado aqui seria compartilhado com a main (cache poisoning)
+      - name: Setup .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      # Credencial do tec-interno só neste processo (mesmo padrão do actions/setup-dotnet)
+      - name: Restore
+        shell: bash
+        env:
+          NUGET_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          env "NuGetPackageSourceCredentials_tec-interno=Username=$GITHUB_ACTOR;Password=$NUGET_TOKEN" \
+            dotnet restore --force-evaluate --disable-build-servers
+
+      - name: Coletar lockfiles
+        uses: tudoemcodigo/tec-workflows/actions/dependabot-lockfiles@v1
+        with:
+          command: coletar
+          lockfiles-dir: ${{ runner.temp }}/lockfiles
+
+      - name: Publicar artefato
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lockfiles
+          path: ${{ runner.temp }}/lockfiles
+          if-no-files-found: error
+          retention-days: 1
+
+  publicar:
+    name: Commitar lockfiles
+    needs: [avaliar, restaurar]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write   # push no ramo do PR (único job com escrita)
+      actions: write    # workflow_dispatch do CI depois do push
+    steps:
+      # Só git: o checkout não executa nada do PR (sem hooks, sem filtros, sem submódulos)
+      - name: Checkout (SHA avaliado)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.avaliar.outputs.head-sha }}
+          persist-credentials: false
+
+      - name: Baixar lockfiles
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lockfiles
+          path: ${{ runner.temp }}/lockfiles-in
+
+      - name: Validar, commitar e enviar
+        id: aplicar
+        uses: tudoemcodigo/tec-workflows/actions/dependabot-lockfiles@v1
+        with:
+          command: aplicar
+          lockfiles-dir: ${{ runner.temp }}/lockfiles-in
+          head-ref: ${{ needs.avaliar.outputs.head-ref }}
+          token: ${{ github.token }}
+
+      - name: Disparar o CI no ramo
+        if: steps.aplicar.outputs.enviado == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_REF: ${{ needs.avaliar.outputs.head-ref }}
+          CI_WORKFLOW: ${{ inputs.ci-workflow }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$CI_WORKFLOW" =~ ^[A-Za-z0-9._-]+\.ya?ml$ ]]; then
+            echo "::error::ci-workflow inválido."
+            exit 1
+          fi
+          if ! gh workflow run "$CI_WORKFLOW" --ref "$HEAD_REF"; then
+            echo "::error::Lockfiles commitados, mas o CI não foi disparado: rode 'gh workflow run $CI_WORKFLOW --ref <ramo>' à mão."
+            exit 1
+          fi
+          echo "CI disparado no ramo do PR." >> "$GITHUB_STEP_SUMMARY"
